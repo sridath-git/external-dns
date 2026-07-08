@@ -357,10 +357,16 @@ func (im *TXTRegistry) generateTXTRecordWithFilter(r *endpoint.Endpoint, filter 
 // for each created/deleted record it will also take into account TXT records for creation/deletion
 func (im *TXTRegistry) ApplyChanges(ctx context.Context, changes *plan.Changes) error {
 	filteredChanges := &plan.Changes{
-		Create:    changes.Create,
-		UpdateNew: endpoint.FilterEndpointsByOwnerID(im.ownerID, changes.UpdateNew),
-		UpdateOld: endpoint.FilterEndpointsByOwnerID(im.ownerID, changes.UpdateOld),
-		Delete:    endpoint.FilterEndpointsByOwnerID(im.ownerID, changes.Delete),
+		Create:    deepCopyEndpoints(changes.Create),
+		UpdateNew: deepCopyEndpoints(endpoint.FilterEndpointsByOwnerID(im.ownerID, changes.UpdateNew)),
+		UpdateOld: deepCopyEndpoints(endpoint.FilterEndpointsByOwnerID(im.ownerID, changes.UpdateOld)),
+		Delete:    deepCopyEndpoints(endpoint.FilterEndpointsByOwnerID(im.ownerID, changes.Delete)),
+	}
+	cacheChanges := &plan.Changes{
+		Create:    filteredChanges.Create,
+		UpdateNew: filteredChanges.UpdateNew,
+		UpdateOld: filteredChanges.UpdateOld,
+		Delete:    filteredChanges.Delete,
 	}
 
 	for _, r := range filteredChanges.Create {
@@ -370,10 +376,6 @@ func (im *TXTRegistry) ApplyChanges(ctx context.Context, changes *plan.Changes) 
 		r.Labels[endpoint.OwnerLabelKey] = im.ownerID
 
 		filteredChanges.Create = append(filteredChanges.Create, im.generateTXTRecordWithFilter(r, im.existingTXTs.isAbsent)...)
-
-		if im.cacheInterval > 0 {
-			im.addToCache(r)
-		}
 	}
 
 	for _, r := range filteredChanges.Delete {
@@ -381,10 +383,6 @@ func (im *TXTRegistry) ApplyChanges(ctx context.Context, changes *plan.Changes) 
 		// !!! TXT record value is uniquely generated from the Labels of the endpoint. Hence old TXT record can be uniquely reconstructed
 		// !!! After migration to the new TXT registry format we can drop records in old format here!!!
 		filteredChanges.Delete = append(filteredChanges.Delete, im.generateTXTRecord(r)...)
-
-		if im.cacheInterval > 0 {
-			im.removeFromCache(r)
-		}
 	}
 
 	// make sure TXT records are consistently updated as well
@@ -392,26 +390,24 @@ func (im *TXTRegistry) ApplyChanges(ctx context.Context, changes *plan.Changes) 
 		// when we updateOld TXT records for which value has changed (due to new label) this would still work because
 		// !!! TXT record value is uniquely generated from the Labels of the endpoint. Hence old TXT record can be uniquely reconstructed
 		filteredChanges.UpdateOld = append(filteredChanges.UpdateOld, im.generateTXTRecord(r)...)
-		// remove old version of record from cache
-		if im.cacheInterval > 0 {
-			im.removeFromCache(r)
-		}
 	}
 
 	// make sure TXT records are consistently updated as well
 	for _, r := range filteredChanges.UpdateNew {
 		filteredChanges.UpdateNew = append(filteredChanges.UpdateNew, im.generateTXTRecord(r)...)
-		// add new version of record to cache
-		if im.cacheInterval > 0 {
-			im.addToCache(r)
-		}
 	}
 
 	// when caching is enabled, disable the provider from using the cache
 	if im.cacheInterval > 0 {
 		ctx = context.WithValue(ctx, provider.RecordsContextKey, nil)
 	}
-	return im.provider.ApplyChanges(ctx, filteredChanges)
+	if err := im.provider.ApplyChanges(ctx, filteredChanges); err != nil {
+		return err
+	}
+	if im.cacheInterval > 0 {
+		im.updateCache(cacheChanges)
+	}
+	return nil
 }
 
 // AdjustEndpoints modifies the endpoints as needed by the specific provider
@@ -437,4 +433,28 @@ func (im *TXTRegistry) removeFromCache(ep *endpoint.Endpoint) {
 			return
 		}
 	}
+}
+
+// updateCache commits the non-TXT portion of an applied change set to the records cache.
+func (im *TXTRegistry) updateCache(changes *plan.Changes) {
+	for _, ep := range changes.Delete {
+		im.removeFromCache(ep)
+	}
+	for _, ep := range changes.UpdateOld {
+		im.removeFromCache(ep)
+	}
+	for _, ep := range changes.Create {
+		im.addToCache(ep.DeepCopy())
+	}
+	for _, ep := range changes.UpdateNew {
+		im.addToCache(ep.DeepCopy())
+	}
+}
+
+func deepCopyEndpoints(endpoints []*endpoint.Endpoint) []*endpoint.Endpoint {
+	result := make([]*endpoint.Endpoint, 0, len(endpoints))
+	for _, ep := range endpoints {
+		result = append(result, ep.DeepCopy())
+	}
+	return result
 }

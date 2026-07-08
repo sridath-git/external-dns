@@ -103,6 +103,19 @@ func (p *errProvider) Records(_ context.Context) ([]*endpoint.Endpoint, error) {
 
 func (p *errProvider) ApplyChanges(_ context.Context, _ *plan.Changes) error { return nil }
 
+type applyChangesProvider struct {
+	provider.BaseProvider
+	err error
+}
+
+func (p *applyChangesProvider) Records(_ context.Context) ([]*endpoint.Endpoint, error) {
+	return nil, nil
+}
+
+func (p *applyChangesProvider) ApplyChanges(_ context.Context, _ *plan.Changes) error {
+	return p.err
+}
+
 func TestTXTRegistry_Records_ProviderError(t *testing.T) {
 	p := &errProvider{err: assert.AnError}
 	r, err := newRegistry(p, "", "", "owner", 0, "", []string{}, []string{}, false, nil, "")
@@ -1432,6 +1445,61 @@ func TestCacheMethods(t *testing.T) {
 	}
 }
 
+func TestTXTRegistryApplyChangesCacheCommit(t *testing.T) {
+	oldDelete := newEndpointWithOwner("delete.example.org", "1.2.3.4", endpoint.RecordTypeA, "owner")
+	oldUpdate := newEndpointWithOwner("update.example.org", "1.2.3.5", endpoint.RecordTypeA, "owner")
+	unchanged := newEndpointWithOwner("unchanged.example.org", "1.2.3.6", endpoint.RecordTypeA, "owner")
+	create := endpoint.NewEndpoint("create.example.org", endpoint.RecordTypeA, "1.2.3.7")
+	originalCreate := create.DeepCopy()
+	newUpdate := newEndpointWithOwner("update.example.org", "1.2.3.8", endpoint.RecordTypeA, "owner")
+	changes := &plan.Changes{
+		Create:    []*endpoint.Endpoint{create},
+		UpdateOld: []*endpoint.Endpoint{oldUpdate},
+		UpdateNew: []*endpoint.Endpoint{newUpdate},
+		Delete:    []*endpoint.Endpoint{oldDelete},
+	}
+
+	tests := []struct {
+		name      string
+		provider  provider.Provider
+		wantError bool
+		wantCache []*endpoint.Endpoint
+	}{
+		{
+			name:      "provider failure leaves cache unchanged",
+			provider:  &applyChangesProvider{err: assert.AnError},
+			wantError: true,
+			wantCache: []*endpoint.Endpoint{oldDelete, oldUpdate, unchanged},
+		},
+		{
+			name:     "provider success commits create update and delete",
+			provider: &applyChangesProvider{},
+			wantCache: []*endpoint.Endpoint{
+				unchanged,
+				newEndpointWithOwner("create.example.org", "1.2.3.7", endpoint.RecordTypeA, "owner"),
+				newUpdate,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := newRegistry(tt.provider, "", "", "owner", time.Hour, "", []string{}, []string{}, false, nil, "")
+			require.NoError(t, err)
+			r.recordsCache = deepCopyEndpoints([]*endpoint.Endpoint{oldDelete, oldUpdate, unchanged})
+
+			err = r.ApplyChanges(t.Context(), changes)
+			if tt.wantError {
+				require.ErrorIs(t, err, assert.AnError)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantCache, r.recordsCache)
+			assert.Equal(t, originalCreate, create, "ApplyChanges must not mutate shared create endpoints")
+		})
+	}
+}
+
 func TestNewTXTScheme(t *testing.T) {
 	p := inmemory.NewInMemoryProvider()
 	err := p.CreateZone(testZone)
@@ -2192,7 +2260,8 @@ func TestRecreateRecordAfterDeletion(t *testing.T) {
 	// 5. Verify that both A and TXT records are recreated successfully.
 	records, err = p.Records(ctx)
 	assert.NoError(t, err)
-	assert.True(t, testutils.SameEndpoints(records, append(desired, txtRecord...)), "Expected records after reconciliation: %v, but got: %v", append(desired, txtRecord...), records)
+	expectedRecords := append([]*endpoint.Endpoint{createdRecords}, txtRecord...)
+	assert.True(t, testutils.SameEndpoints(records, expectedRecords), "Expected records after reconciliation: %v, but got: %v", expectedRecords, records)
 }
 
 // TestTXTRegistryAliasARecordUsesARecordTXTPrefix verifies an A ALIAS record (a CNAME converted by
